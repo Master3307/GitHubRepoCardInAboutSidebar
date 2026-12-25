@@ -1,0 +1,30 @@
+name: Test userscript
+
+on:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+  # GitHub changes its pages without notice, so check every Monday.
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # The tests use live GitHub pages, so allow for one network hiccup.
+      - name: Test on live GitHub pages
+        run: node tests/test.mjs || { sleep 30; node tests/test.mjs; }
