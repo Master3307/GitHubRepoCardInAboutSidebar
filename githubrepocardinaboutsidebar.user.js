@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub Social Preview Card in About Sidebar
 // @namespace    https://github.com/Master3307/GitHubRepoCardInAboutSidebar
-// @version      3.0.0
+// @version      3.1.0
 // @author       MrKoby07
 // @description  Adds a repository social-preview image card below the desktop and mobile About headings on GitHub repository home pages
 // @license      MIT
@@ -12,6 +12,10 @@
 // @grant        GM_deleteValue
 // @grant        GM_listValues
 // @grant        GM_registerMenuCommand
+// @grant        GM_xmlhttpRequest
+// @connect      github.com
+// @connect      opengraph.githubassets.com
+// @connect      repository-images.githubusercontent.com
 // @homepageURL  https://github.com/Master3307/GitHubRepoCardInAboutSidebar
 // @supportURL   https://github.com/Master3307/GitHubRepoCardInAboutSidebar/issues
 // @icon         https://github.com/favicon.ico
@@ -22,7 +26,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "3.0.0";
+  const VERSION = "3.1.0";
   const LOG = "[GitHub Repo Card]";
 
   const FOOTER_VISIBLE_KEY = "github_repo_card_footer_visible";
@@ -34,8 +38,8 @@
   // GitHub's image server fails now and then, so a failed preview is retried.
   const RETRY_DELAYS_MS = [5000, 30000, 120000];
 
-  // Repository key -> social-preview URL taken from GitHub's page metadata.
-  const pageImages = new Map();
+  // Repository key -> promise of its preview, shared by both About headings.
+  const previews = new Map();
   const memorySettings = new Map();
 
   let scheduledTimer = null;
@@ -189,6 +193,8 @@
 
   function findAboutHeadings() {
     const root =
+      // The only container that signed-in and signed-out pages share.
+      document.querySelector("#repos-split-pane-content") ||
       document.querySelector('react-app[app-name="code-view"]') ||
       document.querySelector("#repo-content-pjax-container");
 
@@ -212,52 +218,82 @@
     return `https://opengraph.githubassets.com/1/${path}`;
   }
 
-  function safeImageUrl(value) {
-    if (typeof value !== "string" || !value.trim()) return null;
+  function request(url, responseType) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: "GET",
+        url,
+        responseType,
+        anonymous: true,
+        timeout: 15000,
+        onload(response) {
+          if (response.status === 200) {
+            resolve(response.response);
+            return;
+          }
+
+          const error = new Error(`HTTP ${response.status} from ${url}`);
+          error.status = response.status;
+          reject(error);
+        },
+        onerror: () => reject(new Error(`Could not reach ${url}`)),
+        ontimeout: () => reject(new Error(`Timed out: ${url}`)),
+      });
+    });
+  }
+
+  function toDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  // Signed-in pages have no preview metadata and their CSP blocks GitHub's
+  // preview server, so read the public page and embed the image as data.
+  async function loadPreview(current) {
+    const fallback = getFallbackUrl(current.fullName);
+    let imageUrl = fallback;
+    let isPrivate = false;
 
     try {
-      const url = new URL(value.trim(), location.origin);
-      return url.protocol === "https:" ? url.href : null;
-    } catch {
-      return null;
+      const html = await request(current.url, "text");
+      const match = /<meta property="og:image" content="(https:[^"]+)"/.exec(
+        html,
+      );
+
+      if (match) imageUrl = match[1].replaceAll("&amp;", "&");
+    } catch (error) {
+      // A repository you can open but the public cannot is private.
+      isPrivate = error.status === 404;
+      console.warn(`${LOG} Public page unavailable`, error.message);
     }
-  }
 
-  // GitHub drops this metadata on some in-site navigation, so remember it.
-  function rememberPageImage() {
-    const pageUrl = document.querySelector('meta[property="og:url"]')?.content;
-    const match = /^https:\/\/github\.com\/([^/]+\/[^/]+?)\/?$/.exec(pageUrl);
+    let blob;
 
-    if (!match) return;
+    try {
+      blob = await request(imageUrl, "blob");
+    } catch (error) {
+      if (imageUrl === fallback) throw error;
 
-    for (const selector of [
-      'meta[property="og:image:secure_url"]',
-      'meta[property="og:image"]',
-      'meta[name="twitter:image"]',
-      'meta[name="twitter:image:src"]',
-    ]) {
-      const imageUrl = safeImageUrl(document.querySelector(selector)?.content);
-
-      if (imageUrl) {
-        pageImages.set(match[1].toLowerCase(), imageUrl);
-        return;
-      }
+      imageUrl = fallback;
+      blob = await request(fallback, "blob");
     }
+
+    return { imageUrl, isPrivate, dataUrl: await toDataUrl(blob) };
   }
 
-  function getPreviewUrl(current) {
-    return pageImages.get(current.key) || getFallbackUrl(current.fullName);
-  }
+  function getPreview(current) {
+    if (!previews.has(current.key)) {
+      const preview = loadPreview(current);
 
-  function isPrivate(current) {
-    const read = (name) =>
-      document.querySelector(`meta[name="octolytics-dimension-${name}"]`)
-        ?.content;
+      previews.set(current.key, preview);
+      preview.catch(() => previews.delete(current.key));
+    }
 
-    return (
-      read("repository_nwo")?.toLowerCase() === current.key &&
-      read("repository_public") === "false"
-    );
+    return previews.get(current.key);
   }
 
   function updatePreferences(card) {
@@ -267,12 +303,29 @@
     );
   }
 
-  function setPreviewImage(card, imageUrl) {
-    if (card.dataset.source === imageUrl) return;
+  async function showPreview(card, current, attempt = 0) {
+    const image = card.querySelector(".ghrc-preview");
+    const imageError = card.querySelector(".ghrc-image-error");
 
-    card.dataset.source = imageUrl;
-    card.querySelector(".ghrc-preview-link").href = imageUrl;
-    card.querySelector(".ghrc-preview").src = imageUrl;
+    try {
+      const preview = await getPreview(current);
+
+      card.querySelector(".ghrc-preview-link").href = preview.imageUrl;
+      card.querySelector(".ghrc-private").hidden = !preview.isPrivate;
+      image.src = preview.dataUrl;
+      image.hidden = false;
+      imageError.hidden = true;
+    } catch (error) {
+      image.hidden = true;
+      imageError.hidden = false;
+      console.warn(`${LOG} Preview image failed`, error.message);
+
+      if (attempt < RETRY_DELAYS_MS.length) {
+        window.setTimeout(() => {
+          if (card.isConnected) showPreview(card, current, attempt + 1);
+        }, RETRY_DELAYS_MS[attempt]);
+      }
+    }
   }
 
   function makeCard(current) {
@@ -282,6 +335,7 @@
 
     const previewLink = document.createElement("a");
     previewLink.className = "ghrc-preview-link";
+    previewLink.href = getFallbackUrl(current.fullName);
     previewLink.target = "_blank";
     previewLink.rel = "noopener noreferrer";
     previewLink.title = "Open social-preview image";
@@ -289,7 +343,6 @@
     const image = document.createElement("img");
     image.className = "ghrc-preview";
     image.alt = `${current.fullName} social preview`;
-    image.loading = "eager";
     image.decoding = "async";
 
     const imageError = document.createElement("span");
@@ -297,38 +350,6 @@
     imageError.textContent =
       "Social-preview image could not be loaded. Click to open it.";
     imageError.hidden = true;
-
-    let retries = 0;
-
-    image.addEventListener("load", () => {
-      image.hidden = false;
-      imageError.hidden = true;
-    });
-
-    image.addEventListener("error", () => {
-      const fallback = getFallbackUrl(current.fullName);
-
-      if (image.getAttribute("src") !== fallback) {
-        image.src = fallback;
-        return;
-      }
-
-      image.hidden = true;
-      imageError.hidden = false;
-
-      console.warn(`${LOG} Preview image failed`, {
-        repository: current.fullName,
-        imageUrl: card.dataset.source,
-      });
-
-      if (retries < RETRY_DELAYS_MS.length) {
-        window.setTimeout(() => {
-          if (card.isConnected && image.hidden) {
-            image.src = card.dataset.source;
-          }
-        }, RETRY_DELAYS_MS[retries++]);
-      }
-    });
 
     previewLink.append(image, imageError);
 
@@ -346,6 +367,7 @@
     const privateBadge = document.createElement("span");
     privateBadge.className = "ghrc-private";
     privateBadge.textContent = "Private";
+    privateBadge.hidden = true;
 
     footer.append(repoLink, privateBadge);
     card.append(previewLink, footer);
@@ -362,8 +384,6 @@
   }
 
   function reconcile() {
-    rememberPageImage();
-
     const current = getCurrentRepository();
 
     if (!current) {
@@ -397,6 +417,7 @@
       ) {
         card = makeCard(current);
         heading.insertAdjacentElement("afterend", card);
+        showPreview(card, current);
 
         console.info(`${LOG} Card inserted`, {
           repository: current.fullName,
@@ -405,8 +426,6 @@
       }
 
       updatePreferences(card);
-      setPreviewImage(card, getPreviewUrl(current));
-      card.querySelector(".ghrc-private").hidden = !isPrivate(current);
     }
 
     const count = String(document.querySelectorAll(CARD_SELECTOR).length);
@@ -436,6 +455,7 @@
   }
 
   function refreshCards() {
+    previews.clear();
     removeCards();
     runSafely();
   }
