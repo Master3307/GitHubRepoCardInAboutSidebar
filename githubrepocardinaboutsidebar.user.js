@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub Social Preview Card in About Sidebar
 // @namespace    https://github.com/Master3307/GitHubRepoCardInAboutSidebar
-// @version      2.0.1
+// @version      3.0.0
 // @author       MrKoby07
 // @description  Adds a repository social-preview image card below the desktop and mobile About headings on GitHub repository home pages
 // @license      MIT
@@ -9,9 +9,9 @@
 // @run-at       document-idle
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_listValues
 // @grant        GM_registerMenuCommand
-// @grant        GM_xmlhttpRequest
-// @connect      api.github.com
 // @homepageURL  https://github.com/Master3307/GitHubRepoCardInAboutSidebar
 // @supportURL   https://github.com/Master3307/GitHubRepoCardInAboutSidebar/issues
 // @icon         https://github.com/favicon.ico
@@ -22,22 +22,20 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.0.1";
+  const VERSION = "3.0.0";
   const LOG = "[GitHub Repo Card]";
 
-  const TOKEN_KEY = "github_repo_card_token";
-  const TOKEN_BUTTON_VISIBLE_KEY = "github_repo_card_token_button_visible";
   const FOOTER_VISIBLE_KEY = "github_repo_card_footer_visible";
 
   const CARD_ID = "master3307-github-repo-card";
   const CARD_SELECTOR = `[data-ghrc-card="${CARD_ID}"]`;
   const STYLE_ID = `${CARD_ID}-style`;
 
-  const CACHE_PREFIX = "github_repo_card_cache:";
-  const CACHE_TTL_MS = 15 * 60 * 1000;
+  // GitHub's image server fails now and then, so a failed preview is retried.
+  const RETRY_DELAYS_MS = [5000, 30000, 120000];
 
-  const pendingRequests = new Map();
-  const requestedCards = new WeakSet();
+  // Repository key -> social-preview URL taken from GitHub's page metadata.
+  const pageImages = new Map();
   const memorySettings = new Map();
 
   let scheduledTimer = null;
@@ -162,22 +160,6 @@
         line-height: 14px;
       }
 
-      ${CARD_SELECTOR} .ghrc-settings {
-        flex: 0 0 auto;
-        margin-left: auto;
-        padding: 0;
-        border: 0;
-        color: var(--fgColor-muted, #8b949e);
-        background: transparent;
-        cursor: pointer;
-        font-size: 11px;
-        line-height: 18px;
-      }
-
-      ${CARD_SELECTOR} .ghrc-settings:hover {
-        color: var(--fgColor-accent, #58a6ff);
-      }
-
       ${CARD_SELECTOR} .ghrc-image-error {
         display: block;
         padding: 12px;
@@ -196,28 +178,21 @@
     const parts = location.pathname.split("/").filter(Boolean);
     if (parts.length !== 2) return null;
 
-    const [owner, repo] = parts;
-    const fullName = `${owner}/${repo}`;
+    const fullName = parts.join("/");
 
     return {
-      owner,
-      repo,
       fullName,
       key: fullName.toLowerCase(),
       url: `https://github.com/${fullName}`,
     };
   }
 
-  function isCurrentRepository(current) {
-    return getCurrentRepository()?.key === current.key;
-  }
-
   function findAboutHeadings() {
     const root =
       document.querySelector('react-app[app-name="code-view"]') ||
-      document.querySelector("#repo-content-pjax-container") ||
-      document.querySelector("main") ||
-      document;
+      document.querySelector("#repo-content-pjax-container");
+
+    if (!root) return [];
 
     return [...root.querySelectorAll("h2")].filter((heading) => {
       return (
@@ -248,26 +223,12 @@
     }
   }
 
-  function getPageImage(current) {
-    const metadataPage = document.querySelector(
-      'meta[property="og:url"]',
-    )?.content;
+  // GitHub drops this metadata on some in-site navigation, so remember it.
+  function rememberPageImage() {
+    const pageUrl = document.querySelector('meta[property="og:url"]')?.content;
+    const match = /^https:\/\/github\.com\/([^/]+\/[^/]+?)\/?$/.exec(pageUrl);
 
-    // Avoid reusing another repository's metadata during soft navigation.
-    if (!metadataPage) return null;
-
-    try {
-      const url = new URL(metadataPage, location.origin);
-
-      if (
-        url.hostname !== "github.com" ||
-        url.pathname.replace(/\/$/, "").toLowerCase() !== `/${current.key}`
-      ) {
-        return null;
-      }
-    } catch {
-      return null;
-    }
+    if (!match) return;
 
     for (const selector of [
       'meta[property="og:image:secure_url"]',
@@ -277,143 +238,46 @@
     ]) {
       const imageUrl = safeImageUrl(document.querySelector(selector)?.content);
 
-      if (imageUrl) return imageUrl;
-    }
-
-    return null;
-  }
-
-  function getCachedRepository(current) {
-    const cached = getValue(`${CACHE_PREFIX}${current.key}`, null);
-
-    if (
-      !cached?.data ||
-      typeof cached.savedAt !== "number" ||
-      Date.now() - cached.savedAt > CACHE_TTL_MS
-    ) {
-      return null;
-    }
-
-    return cached.data;
-  }
-
-  function fetchRepository(current) {
-    const cached = getCachedRepository(current);
-
-    if (cached) return Promise.resolve(cached);
-
-    if (pendingRequests.has(current.key)) {
-      return pendingRequests.get(current.key);
-    }
-
-    if (typeof GM_xmlhttpRequest !== "function") {
-      return Promise.reject(new Error("GM_xmlhttpRequest is unavailable"));
-    }
-
-    const token = String(getValue(TOKEN_KEY, "") || "").trim();
-
-    const request = new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
-        method: "GET",
-        url:
-          "https://api.github.com/repos/" +
-          encodeURIComponent(current.owner) +
-          "/" +
-          encodeURIComponent(current.repo),
-        responseType: "json",
-        timeout: 15000,
-        headers: {
-          Accept: "application/vnd.github+json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        onload(response) {
-          let data = response.response;
-
-          if (!data || typeof data !== "object") {
-            try {
-              data = JSON.parse(response.responseText);
-            } catch {
-              data = null;
-            }
-          }
-
-          if (
-            response.status >= 200 &&
-            response.status < 300 &&
-            typeof data?.full_name === "string"
-          ) {
-            setValue(`${CACHE_PREFIX}${current.key}`, {
-              savedAt: Date.now(),
-              data,
-            });
-
-            resolve(data);
-            return;
-          }
-
-          reject(
-            new Error(
-              `GitHub API ${response.status}: ${
-                data?.message || response.statusText || "Request failed"
-              }`,
-            ),
-          );
-        },
-        onerror() {
-          reject(new Error("GitHub API network request failed"));
-        },
-        ontimeout() {
-          reject(new Error("GitHub API request timed out"));
-        },
-      });
-    });
-
-    pendingRequests.set(current.key, request);
-
-    const cleanup = () => {
-      if (pendingRequests.get(current.key) === request) {
-        pendingRequests.delete(current.key);
+      if (imageUrl) {
+        pageImages.set(match[1].toLowerCase(), imageUrl);
+        return;
       }
-    };
+    }
+  }
 
-    request.then(cleanup, cleanup);
-    return request;
+  function getPreviewUrl(current) {
+    return pageImages.get(current.key) || getFallbackUrl(current.fullName);
+  }
+
+  function isPrivate(current) {
+    const read = (name) =>
+      document.querySelector(`meta[name="octolytics-dimension-${name}"]`)
+        ?.content;
+
+    return (
+      read("repository_nwo")?.toLowerCase() === current.key &&
+      read("repository_public") === "false"
+    );
   }
 
   function updatePreferences(card) {
-    const footer = card.querySelector(".ghrc-footer");
-    const settings = card.querySelector(".ghrc-settings");
-
-    if (footer) {
-      footer.hidden = !getValue(FOOTER_VISIBLE_KEY, true);
-    }
-
-    if (settings) {
-      settings.hidden = !getValue(TOKEN_BUTTON_VISIBLE_KEY, true);
-    }
+    card.querySelector(".ghrc-footer").hidden = !getValue(
+      FOOTER_VISIBLE_KEY,
+      true,
+    );
   }
 
   function setPreviewImage(card, imageUrl) {
-    const image = card.querySelector(".ghrc-preview");
-    const link = card.querySelector(".ghrc-preview-link");
-    const error = card.querySelector(".ghrc-image-error");
+    if (card.dataset.source === imageUrl) return;
 
-    if (!image || !link) return;
-    if (image.getAttribute("src") === imageUrl) return;
-
-    delete image.dataset.fallbackTried;
-    image.hidden = false;
-
-    if (error) error.hidden = true;
-
-    link.href = imageUrl;
-    image.src = imageUrl;
+    card.dataset.source = imageUrl;
+    card.querySelector(".ghrc-preview-link").href = imageUrl;
+    card.querySelector(".ghrc-preview").src = imageUrl;
   }
 
   function makeCard(current) {
     const card = document.createElement("div");
     card.setAttribute("data-ghrc-card", CARD_ID);
-    card.dataset.repo = current.fullName;
     card.dataset.repoKey = current.key;
 
     const previewLink = document.createElement("a");
@@ -434,20 +298,17 @@
       "Social-preview image could not be loaded. Click to open it.";
     imageError.hidden = true;
 
+    let retries = 0;
+
     image.addEventListener("load", () => {
       image.hidden = false;
       imageError.hidden = true;
     });
 
     image.addEventListener("error", () => {
-      const fallback = getFallbackUrl(card.dataset.repo);
+      const fallback = getFallbackUrl(current.fullName);
 
-      if (
-        image.getAttribute("src") !== fallback &&
-        image.dataset.fallbackTried !== "true"
-      ) {
-        image.dataset.fallbackTried = "true";
-        previewLink.href = fallback;
+      if (image.getAttribute("src") !== fallback) {
         image.src = fallback;
         return;
       }
@@ -456,9 +317,17 @@
       imageError.hidden = false;
 
       console.warn(`${LOG} Preview image failed`, {
-        repository: card.dataset.repo,
-        imageUrl: image.getAttribute("src"),
+        repository: current.fullName,
+        imageUrl: card.dataset.source,
       });
+
+      if (retries < RETRY_DELAYS_MS.length) {
+        window.setTimeout(() => {
+          if (card.isConnected && image.hidden) {
+            image.src = card.dataset.source;
+          }
+        }, RETRY_DELAYS_MS[retries++]);
+      }
     });
 
     previewLink.append(image, imageError);
@@ -474,83 +343,14 @@
     repoLink.textContent = current.fullName;
     repoLink.title = `Open ${current.fullName}`;
 
-    const settings = document.createElement("button");
-    settings.type = "button";
-    settings.className = "ghrc-settings";
-    settings.textContent = "Token";
-    settings.title = "Configure GitHub token";
-    settings.addEventListener("click", configureToken);
+    const privateBadge = document.createElement("span");
+    privateBadge.className = "ghrc-private";
+    privateBadge.textContent = "Private";
 
-    footer.append(repoLink, settings);
+    footer.append(repoLink, privateBadge);
     card.append(previewLink, footer);
 
-    updatePreferences(card);
-    setPreviewImage(
-      card,
-      getPageImage(current) || getFallbackUrl(current.fullName),
-    );
-
     return card;
-  }
-
-  function upgradeCard(card, current, repository) {
-    if (!card.isConnected || !isCurrentRepository(current)) return;
-
-    card.dataset.repo = repository.full_name;
-
-    const repoLink = card.querySelector(".ghrc-name");
-    const footer = card.querySelector(".ghrc-footer");
-    const settings = card.querySelector(".ghrc-settings");
-    const badge = card.querySelector(".ghrc-private");
-
-    if (repoLink) {
-      repoLink.href = repository.html_url || current.url;
-      repoLink.textContent = repository.full_name;
-      repoLink.title = `Open ${repository.full_name}`;
-    }
-
-    if (repository.private && !badge && footer) {
-      const privateBadge = document.createElement("span");
-      privateBadge.className = "ghrc-private";
-      privateBadge.textContent = "Private";
-      footer.insertBefore(privateBadge, settings || null);
-    } else if (!repository.private) {
-      badge?.remove();
-    }
-
-    const image = card.querySelector(".ghrc-preview");
-
-    if (image) {
-      image.alt = `${repository.full_name} social preview`;
-    }
-
-    const preferredImage =
-      getPageImage(current) ||
-      safeImageUrl(repository.social_preview_image_url);
-
-    if (preferredImage) {
-      setPreviewImage(card, preferredImage);
-    }
-
-    updatePreferences(card);
-  }
-
-  function requestMetadata(card, current) {
-    if (requestedCards.has(card)) return;
-    requestedCards.add(card);
-
-    fetchRepository(current)
-      .then((repository) => {
-        upgradeCard(card, current, repository);
-      })
-      .catch((error) => {
-        if (card.isConnected && isCurrentRepository(current)) {
-          console.warn(
-            `${LOG} Metadata unavailable; keeping preview`,
-            error.message,
-          );
-        }
-      });
   }
 
   function removeCards() {
@@ -562,6 +362,8 @@
   }
 
   function reconcile() {
+    rememberPageImage();
+
     const current = getCurrentRepository();
 
     if (!current) {
@@ -603,7 +405,8 @@
       }
 
       updatePreferences(card);
-      requestMetadata(card, current);
+      setPreviewImage(card, getPreviewUrl(current));
+      card.querySelector(".ghrc-private").hidden = !isPrivate(current);
     }
 
     const count = String(document.querySelectorAll(CARD_SELECTOR).length);
@@ -637,28 +440,10 @@
     runSafely();
   }
 
-  function configureToken() {
-    const existing = String(getValue(TOKEN_KEY, "") || "");
+  function toggleFooter() {
+    setValue(FOOTER_VISIBLE_KEY, !getValue(FOOTER_VISIBLE_KEY, true));
 
-    const next = window.prompt(
-      existing
-        ? "Paste a replacement GitHub token, or leave blank to remove the saved token."
-        : "Paste a fine-grained GitHub token. It is saved in this userscript manager.",
-      "",
-    );
-
-    if (next === null) return;
-
-    setValue(TOKEN_KEY, next.trim());
-    refreshCards();
-  }
-
-  function togglePreference(key) {
-    setValue(key, !getValue(key, true));
-
-    document.querySelectorAll(CARD_SELECTOR).forEach((card) => {
-      updatePreferences(card);
-    });
+    document.querySelectorAll(CARD_SELECTOR).forEach(updatePreferences);
   }
 
   function showDiagnostics() {
@@ -668,32 +453,19 @@
       aboutHeadings: findAboutHeadings().length,
       cards: document.querySelectorAll(CARD_SELECTOR).length,
       stylesheetPresent: Boolean(document.getElementById(STYLE_ID)),
-      tokenConfigured: Boolean(getValue(TOKEN_KEY, "")),
       footerVisible: getValue(FOOTER_VISIBLE_KEY, true),
-      tokenButtonVisible: getValue(TOKEN_BUTTON_VISIBLE_KEY, true),
-      apiAvailable: typeof GM_xmlhttpRequest === "function",
     };
 
     console.info(`${LOG} Diagnostics`, report);
     window.alert(JSON.stringify(report, null, 2));
   }
 
-  registerMenu("Toggle footer visibility", () => {
-    togglePreference(FOOTER_VISIBLE_KEY);
-  });
+  // Version 2 saved a GitHub token and API responses that are no longer used.
+  for (const key of GM_listValues()) {
+    if (key !== FOOTER_VISIBLE_KEY) GM_deleteValue(key);
+  }
 
-  registerMenu("Toggle Token button visibility", () => {
-    togglePreference(TOKEN_BUTTON_VISIBLE_KEY);
-  });
-
-  registerMenu("Configure GitHub repo-card token", configureToken);
-
-  registerMenu("Remove GitHub repo-card token", () => {
-    setValue(TOKEN_KEY, "");
-    refreshCards();
-    window.alert("The saved GitHub repo-card token was removed.");
-  });
-
+  registerMenu("Toggle footer visibility", toggleFooter);
   registerMenu("Refresh GitHub repo cards", refreshCards);
   registerMenu("Show GitHub repo-card diagnostics", showDiagnostics);
 
@@ -708,7 +480,6 @@
 
   window.addEventListener("pageshow", schedule);
   window.addEventListener("popstate", schedule);
-  window.addEventListener("resize", schedule);
 
   document.addEventListener("turbo:before-cache", () => {
     if (scheduledTimer !== null) {
@@ -725,17 +496,6 @@
     childList: true,
     subtree: true,
   });
-
-  let lastPath = location.pathname;
-
-  window.setInterval(() => {
-    const pathChanged = location.pathname !== lastPath;
-    lastPath = location.pathname;
-
-    if (pathChanged || getCurrentRepository()) {
-      schedule();
-    }
-  }, 2000);
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", runSafely, {
